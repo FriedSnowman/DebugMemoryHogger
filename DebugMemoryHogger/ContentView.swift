@@ -74,15 +74,13 @@ struct ContentView: View {
             let chunkSize = 32 * 1_048_576 // 32 MiB chunks hit limits quickly
 
             while !Task.isCancelled {
-                autoreleasepool {
-                    let block = Data(repeating: 0xA5, count: chunkSize)
-                    let byteCount = block.count
+                let block = autoreleasepool { Data(repeating: 0xA5, count: chunkSize) }
+                let byteCount = block.count
 
-                    await MainActor.run {
-                        allocations.append(block)
-                        allocatedBytes += byteCount
-                        statusMessage = "Chunks grabbed: \(allocations.count)"
-                    }
+                await MainActor.run {
+                    allocations.append(block)
+                    allocatedBytes += byteCount
+                    statusMessage = "Chunks grabbed: \(allocations.count)"
                 }
 
                 // Yield briefly so the system can process UI updates between allocations.
