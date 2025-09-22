@@ -9,11 +9,15 @@ import SwiftUI
 
 @MainActor
 struct ContentView: View {
+    @AppStorage("maxAllocatedBytes") private var storedMaxAllocatedBytes: Int = 0
+
     @State private var allocations: [Data] = []
     @State private var allocatedBytes: Int = 0
     @State private var hogTask: Task<Void, Never>? = nil
+    @State private var hogTaskToken: UUID? = nil
     @State private var isHogging = false
     @State private var statusMessage = "Tap the button to start hogging memory."
+    @State private var targetAllocationInput: String = ""
 
     var body: some View {
         VStack(spacing: 24) {
@@ -28,20 +32,48 @@ struct ContentView: View {
                     .font(.headline.monospacedDigit())
             }
 
-            Button {
-                startHogging()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "externaldrive.fill.badge.plus")
-                    Text("Fill me up")
-                        .fontWeight(.semibold)
+            VStack(spacing: 12) {
+                Button {
+                    startHogging()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "externaldrive.fill.badge.plus")
+                        Text("Fill me up")
+                            .fontWeight(.semibold)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity)
+                .buttonStyle(.borderedProminent)
+                .disabled(isHogging)
+
+                HStack(alignment: .center, spacing: 12) {
+                    TextField("Fill amount (MB)", text: $targetAllocationInput)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.decimalPad)
+                        .disabled(isHogging)
+
+                    Button {
+                        allocateTargetAmount()
+                    } label: {
+                        VStack {
+                            Text("Allocate target")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(minWidth: 120)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isHogging || targetAllocationBytes == nil)
+                }
+
+                if let targetBytes = targetAllocationBytes {
+                    Text("Target: \(byteFormatter.string(fromByteCount: Int64(targetBytes)))")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(isHogging)
 
             if isHogging {
                 ProgressView("Allocating chunks…")
@@ -51,6 +83,9 @@ struct ContentView: View {
             Spacer()
         }
         .padding()
+        .onAppear {
+            syncTargetInputWithStoredMax()
+        }
         .onDisappear {
             stopHogging()
         }
@@ -64,23 +99,58 @@ struct ContentView: View {
         return "Allocated: \(formatter.string(fromByteCount: Int64(allocatedBytes)))"
     }
 
-    private func startHogging() {
+    private var targetAllocationBytes: Int? {
+        guard let value = Double(targetAllocationInput.trimmingCharacters(in: .whitespaces)), value > 0 else {
+            return nil
+        }
+
+        let bytes = Int(value * Double(bytesInMiB))
+        return bytes > 0 ? bytes : nil
+    }
+
+    private var byteFormatter: ByteCountFormatter {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useMB, .useGB]
+        formatter.countStyle = .binary
+        return formatter
+    }
+
+    private func startHogging(targetBytes: Int? = nil) {
         guard hogTask == nil else { return }
 
         isHogging = true
-        statusMessage = "Gorging on every last drop of RAM…"
+        statusMessage = statusMessageForStart(targetBytes: targetBytes)
 
-        hogTask = Task.detached(priority: .userInitiated) {
+        let token = UUID()
+        hogTaskToken = token
+
+        let task = Task.detached(priority: .userInitiated) { [targetBytes] in
             let chunkSize = 32 * 1_048_576 // 32 MiB chunks hit limits quickly
 
             while !Task.isCancelled {
                 let block = autoreleasepool { Data(repeating: 0xA5, count: chunkSize) }
                 let byteCount = block.count
 
-                await MainActor.run {
+                let reachedTarget = await MainActor.run { () -> Bool in
                     allocations.append(block)
                     allocatedBytes += byteCount
-                    statusMessage = "Chunks grabbed: \(allocations.count)"
+
+                    if allocatedBytes > storedMaxAllocatedBytes {
+                        storedMaxAllocatedBytes = allocatedBytes
+                        syncTargetInputWithStoredMax()
+                    }
+
+                    if let targetBytes {
+                        statusMessage = "Allocated \(byteFormatter.string(fromByteCount: Int64(allocatedBytes))) of \(byteFormatter.string(fromByteCount: Int64(targetBytes)))."
+                        return allocatedBytes >= targetBytes
+                    } else {
+                        statusMessage = "Chunks grabbed: \(allocations.count)"
+                        return false
+                    }
+                }
+
+                if reachedTarget {
+                    break
                 }
 
                 // Yield briefly so the system can process UI updates between allocations.
@@ -88,20 +158,70 @@ struct ContentView: View {
             }
 
             await MainActor.run {
-                isHogging = false
-                hogTask = nil
+                if hogTaskToken == token {
+                    isHogging = false
+                    hogTask = nil
+                    hogTaskToken = nil
+                    if targetBytes != nil {
+                        statusMessage = "Target allocation complete."
+                    }
+                }
             }
         }
+
+        hogTask = task
+    }
+
+    private func statusMessageForStart(targetBytes: Int?) -> String {
+        if let targetBytes {
+            return "Aiming for \(byteFormatter.string(fromByteCount: Int64(targetBytes))) of RAM…"
+        }
+        return "Gorging on every last drop of RAM…"
+    }
+
+    private func allocateTargetAmount() {
+        guard let targetBytes = targetAllocationBytes else {
+            statusMessage = "Enter a positive number of megabytes."
+            return
+        }
+
+        if allocatedBytes > 0 {
+            stopHogging()
+        }
+
+        startHogging(targetBytes: targetBytes)
     }
 
     private func stopHogging() {
         hogTask?.cancel()
         hogTask = nil
+        hogTaskToken = nil
+
+        if allocatedBytes > storedMaxAllocatedBytes {
+            storedMaxAllocatedBytes = allocatedBytes
+            syncTargetInputWithStoredMax()
+        }
+
         allocations.removeAll(keepingCapacity: false)
         allocatedBytes = 0
         isHogging = false
         statusMessage = "Memory hog reset."
     }
+
+    private func syncTargetInputWithStoredMax() {
+        guard storedMaxAllocatedBytes > 0 else { return }
+        targetAllocationInput = megabyteString(from: storedMaxAllocatedBytes)
+    }
+
+    private func megabyteString(from bytes: Int) -> String {
+        let mbValue = Double(bytes) / Double(bytesInMiB)
+        if mbValue.rounded() == mbValue {
+            return String(format: "%.0f", mbValue)
+        }
+        return String(format: "%.2f", mbValue)
+    }
+
+    private var bytesInMiB: Int { 1_048_576 }
 }
 
 #Preview {
