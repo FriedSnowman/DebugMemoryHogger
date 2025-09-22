@@ -7,6 +7,8 @@
 
 import SwiftUI
 
+private let bytesInMiB = 1_048_576
+
 @MainActor
 struct ContentView: View {
     @AppStorage("maxAllocatedBytes") private var storedMaxAllocatedBytes: Int = 0
@@ -49,7 +51,7 @@ struct ContentView: View {
                 .disabled(isHogging)
 
                 HStack(alignment: .center, spacing: 12) {
-                    TextField("Fill amount (MB)", text: $targetAllocationInput)
+                    TextField("Previous max (MB)", text: $targetAllocationInput)
                         .textFieldStyle(.roundedBorder)
                         .keyboardType(.decimalPad)
                         .disabled(isHogging)
@@ -125,10 +127,10 @@ struct ContentView: View {
         hogTaskToken = token
 
         let task = Task.detached(priority: .userInitiated) { [targetBytes] in
-            let chunkSize = 32 * 1_048_576 // 32 MiB chunks hit limits quickly
+            let chunkSize = 32 * bytesInMiB // 32 MiB chunks hit limits quickly
 
             while !Task.isCancelled {
-                let block = autoreleasepool { Data(repeating: 0xA5, count: chunkSize) }
+                let block = autoreleasepool { randomDataBlock(of: chunkSize) }
                 let byteCount = block.count
 
                 let reachedTarget = await MainActor.run { () -> Bool in
@@ -221,9 +223,17 @@ struct ContentView: View {
         return String(format: "%.2f", mbValue)
     }
 
-    private var bytesInMiB: Int { 1_048_576 }
 }
 
 #Preview {
     ContentView()
+}
+
+private func randomDataBlock(of size: Int) -> Data {
+    var data = Data(count: size)
+    data.withUnsafeMutableBytes { buffer in
+        guard let baseAddress = buffer.baseAddress else { return }
+        arc4random_buf(baseAddress, buffer.count)
+    }
+    return data
 }
